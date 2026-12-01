@@ -102,6 +102,7 @@ def detect_gpus() -> list[GpuInfo]:
     try:
         out = subprocess.run(
             [exe, "--query-gpu=name,memory.total,driver_version", "--format=csv,noheader,nounits"],
+            stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
             timeout=10,
@@ -149,6 +150,8 @@ def probe_runtime() -> RuntimeInfo:
     try:
         out = subprocess.run(
             [sys.executable, "-m", "app.hardware"],
+            # Lo stdin del worker è una pipe in lettura bloccante: ereditarla blocca il figlio.
+            stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
             timeout=120,

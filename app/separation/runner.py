@@ -51,6 +51,9 @@ def run_child(
             env[var] = str(cpu_threads)
     proc = subprocess.Popen(
         [sys.executable, "-m", module, *args],
+        # Mai ereditare lo stdin del worker: è una pipe su cui un thread resta in lettura
+        # bloccante (--watch-stdin) e su Windows il figlio si bloccherebbe all'avvio.
+        stdin=subprocess.DEVNULL,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         env=env,

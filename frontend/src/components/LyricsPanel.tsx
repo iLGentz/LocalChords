@@ -1,6 +1,6 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent, type ReactNode } from "react";
 
-import { Button, Notice } from "@/components/ui";
+import { Button, Notice, ProgressBar } from "@/components/ui";
 import {
   api,
   apiGet,
@@ -43,7 +43,7 @@ export function LyricsPanel({ song, time, onSeek, chordLabel }: LyricsPanelProps
       .then(([l, c]) => {
         setLyrics(l);
         setChords(c.filter((x) => x.chord !== "N"));
-        if (isJobActive(l.job)) timer = window.setTimeout(reload, 1500);
+        if (isJobActive(l.job) || isJobActive(l.whisper.download_job)) timer = window.setTimeout(reload, 1500);
       })
       .catch((e: unknown) => {
         if (!controller.signal.aborted) setError(asApiError(e));
@@ -136,7 +136,7 @@ export function LyricsPanel({ song, time, onSeek, chordLabel }: LyricsPanelProps
         </p>
       )}
 
-      {lyrics && !working && <StatusNote lyrics={lyrics} onChanged={reload} />}
+      {lyrics && !working && <StatusNote songId={song.id} lyrics={lyrics} onChanged={reload} />}
 
       {lyrics && hasLines && mode === "karaoke" && (
         <Karaoke lines={lyrics.lines} chords={chords} chordLabel={chordLabel} time={time} onSeek={onSeek} />
@@ -159,23 +159,51 @@ export function LyricsPanel({ song, time, onSeek, chordLabel }: LyricsPanelProps
 
 // ----------------------------------------------------------------- stato
 
-function StatusNote({ lyrics, onChanged }: { lyrics: Lyrics; onChanged: () => void }) {
+function StatusNote({ songId, lyrics, onChanged }: { songId: string; lyrics: Lyrics; onChanged: () => void }) {
   const [busy, setBusy] = useState(false);
-  const downloadWhisper = async (): Promise<void> => {
+  const [actionError, setActionError] = useState<ApiError | null>(null);
+  /** Esegue una chiamata dei pulsanti dell'avviso mostrando l'eventuale errore. */
+  const call = async (method: "POST", path: string, body?: unknown): Promise<void> => {
     setBusy(true);
+    setActionError(null);
     try {
-      await api("POST", `/models/${lyrics.whisper.model_id}/download`);
+      await api(method, path, body);
+    } catch (e) {
+      setActionError(asApiError(e));
     } finally {
       setBusy(false);
       onChanged();
     }
   };
   const w = lyrics.whisper;
-  const whisperAction = !w.installed ? (
-    <Button variant="secondary" disabled={busy} onClick={() => void downloadWhisper()}>
+  const dl = isJobActive(w.download_job) ? w.download_job : null;
+  const whisperAction = dl ? (
+    <div className="flex min-w-48 items-center gap-2">
+      <ProgressBar value={dl.status === "queued" ? null : dl.progress} label={`Download di ${w.label}`} />
+      <Button variant="ghost" disabled={busy} onClick={() => void call("POST", `/jobs/${dl.id}/cancel`)}>
+        Annulla
+      </Button>
+    </div>
+  ) : !w.installed ? (
+    <Button variant="secondary" disabled={busy} onClick={() => void call("POST", `/models/${w.model_id}/download`)}>
       Scarica {w.label} ({w.size_mb} MB)
     </Button>
+  ) : lyrics.status === "model_missing" ? (
+    <Button variant="secondary" disabled={busy} onClick={() => void call("POST", `/songs/${songId}/lyrics/refresh`, { search: true })}>
+      Trascrivi ora
+    </Button>
   ) : undefined;
+
+  return (
+    <>
+      {actionError && <Notice tone="error">{actionError.message}</Notice>}
+      <StatusMessage lyrics={lyrics} action={whisperAction} />
+    </>
+  );
+}
+
+function StatusMessage({ lyrics, action: whisperAction }: { lyrics: Lyrics; action: ReactNode }) {
+  const w = lyrics.whisper;
 
   const source =
     lyrics.source === "lrclib"

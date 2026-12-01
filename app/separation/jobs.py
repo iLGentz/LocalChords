@@ -194,6 +194,8 @@ def run_download(settings: Settings, db: Database, ctx: JobContext) -> None:
                 whisper.alias,
                 "--model-dir",
                 str(whisper_dir(settings.data_dir, whisper)),
+                "--expected-mb",
+                str(whisper.size_mb),
             ],
             cpu_only=True,
             on_progress=lambda f: ctx.progress(f),

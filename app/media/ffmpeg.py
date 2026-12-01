@@ -98,6 +98,7 @@ class MediaTools:
                     "-show_streams",
                     str(path),
                 ],
+                stdin=subprocess.DEVNULL,
                 capture_output=True,
                 timeout=PROBE_TIMEOUT_S,
                 creationflags=_NO_WINDOW,
@@ -189,6 +190,7 @@ class MediaTools:
         ]
         proc = subprocess.Popen(
             cmd,
+            stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             creationflags=_NO_WINDOW,

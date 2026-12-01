@@ -10,6 +10,7 @@ import argparse
 import json
 import os
 import sys
+import threading
 from pathlib import Path
 from typing import Any
 
@@ -48,10 +49,40 @@ def _progress(fraction: float) -> None:
     sys.stderr.flush()
 
 
+def _dir_bytes(root: Path) -> int:
+    total = 0
+    for f in root.rglob("*"):
+        try:
+            if f.is_file():
+                total += f.stat().st_size
+        except OSError:  # file rinominato o rimosso durante la scansione
+            pass
+    return total
+
+
 def _cmd_download(ns: argparse.Namespace) -> dict[str, Any]:
+    # hf-xet scrive il file solo a download concluso (nessun avanzamento misurabile) e su
+    # alcune reti resta quasi fermo: con l'HTTP classico il file cresce su disco.
+    # Va impostato prima di importare huggingface_hub (letto all'import).
+    os.environ.setdefault("HF_HUB_DISABLE_XET", "1")
     from faster_whisper import download_model
 
-    download_model(ns.alias, output_dir=ns.model_dir)
+    # faster-whisper disattiva le barre di tqdm: l'avanzamento si misura dai byte su disco.
+    expected = ns.expected_mb * 1024 * 1024
+    done = threading.Event()
+
+    def watch() -> None:
+        root = Path(ns.model_dir)
+        while not done.wait(0.5):
+            if expected > 0 and root.is_dir():
+                _progress(min(_dir_bytes(root) / expected, 0.99))
+
+    threading.Thread(target=watch, name="download-progress", daemon=True).start()
+    try:
+        download_model(ns.alias, output_dir=ns.model_dir)
+    finally:
+        done.set()
+    _progress(1.0)
     return {"ok": True}
 
 
@@ -113,6 +144,7 @@ def main(argv: list[str] | None = None) -> int:
     dl = sub.add_parser("download")
     dl.add_argument("--alias", required=True)
     dl.add_argument("--model-dir", required=True)
+    dl.add_argument("--expected-mb", type=int, default=0)
     tr = sub.add_parser("transcribe")
     tr.add_argument("--model-dir", required=True)
     tr.add_argument("--audio", required=True)

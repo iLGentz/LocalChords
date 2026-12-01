@@ -204,6 +204,7 @@ def _to_mp3(
             *meta,
             str(out),
         ],
+        stdin=subprocess.DEVNULL,
         capture_output=True,
         creationflags=_NO_WINDOW,
         check=False,

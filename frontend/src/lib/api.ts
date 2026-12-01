@@ -405,7 +405,15 @@ export interface Lyrics {
   note: "lrclib_disabled" | "lrclib_error" | "not_found" | null;
   language: string | null;
   lrclib_enabled: boolean;
-  whisper: { model_id: string; label: string; size_mb: number; installed: boolean; device: string };
+  whisper: {
+    model_id: string;
+    label: string;
+    size_mb: number;
+    installed: boolean;
+    device: string;
+    /** Download del modello in corso, anche se avviato dalle impostazioni. */
+    download_job: Job | null;
+  };
   can_undo: boolean;
   can_redo: boolean;
   job: Job | null;

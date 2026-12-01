@@ -13,7 +13,7 @@ from app.api.schemas import JobOut
 from app.db.models import Job, LyricLine, LyricWord, Origin
 from app.editing import history
 from app.errors import AppError
-from app.importing.service import ACTIVE_JOB_STATUSES
+from app.importing.service import ACTIVE_JOB_STATUSES, DOWNLOAD_MODEL
 from app.lyrics import editor
 from app.lyrics.jobs import LYRICS, plan_whisper
 
@@ -49,6 +49,8 @@ class WhisperInfo(BaseModel):
     size_mb: int
     installed: bool
     device: str
+    download_job: JobOut | None
+    """Download del modello in corso (anche se avviato dalle impostazioni)."""
 
 
 class LyricsOut(BaseModel):
@@ -109,10 +111,22 @@ def get_lyrics(song_id: str, songs: SongsDep, db: DatabaseDep, settings: Setting
             .order_by(Job.created_at.desc())
             .limit(1)
         ).first()
+        plan = plan_whisper(settings, db, song.duration_s)
+        download = next(
+            (
+                j
+                for j in s.scalars(
+                    select(Job).where(
+                        Job.kind == DOWNLOAD_MODEL, Job.status.in_(ACTIVE_JOB_STATUSES)
+                    )
+                )
+                if (j.payload or {}).get("model_id") == plan.model.id
+            ),
+            None,
+        )
     data: dict[str, Any] = (job.checkpoint or {}).get("data", {}) if job else {}
     align = data.get("align") or {}
     reference = data.get("reference") or {}
-    plan = plan_whisper(settings, db, song.duration_s)
     hstate = history.state(db, song_id)
     return LyricsOut(
         source=song.lyrics_source.value if song.lyrics_source else None,
@@ -126,6 +140,7 @@ def get_lyrics(song_id: str, songs: SongsDep, db: DatabaseDep, settings: Setting
             size_mb=plan.model.size_mb,
             installed=plan.installed,
             device=plan.device.value,
+            download_job=JobOut.from_job(download) if download else None,
         ),
         can_undo=hstate.can_undo,
         can_redo=hstate.can_redo,
