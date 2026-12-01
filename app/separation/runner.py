@@ -51,6 +51,9 @@ def run_child(
             env[var] = str(cpu_threads)
     proc = subprocess.Popen(
         [sys.executable, "-m", module, *args],
+        # Mai ereditare lo stdin del worker: è una pipe su cui un thread resta in lettura
+        # bloccante (--watch-stdin) e su Windows il figlio si bloccherebbe all'avvio.
+        stdin=subprocess.DEVNULL,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         env=env,
@@ -148,6 +151,29 @@ def _cmd_separate(ns: argparse.Namespace) -> dict[str, Any]:
     return {"ok": True, "files": paths, "cuda": bool(torch.cuda.is_available())}
 
 
+def _classify(exc: BaseException, *, download: bool) -> dict[str, Any]:
+    """Errore del processo figlio → ``{ok: False, code, error}`` in italiano."""
+    text = str(exc)
+    lower = text.lower()
+    if "out of memory" in lower and ("cuda" in lower or "gpu" in lower):
+        code, message = (
+            "vram_insufficient",
+            "Memoria della GPU (VRAM) insufficiente per questo modello.",
+        )
+    elif "out of memory" in lower:
+        code, message = "out_of_memory", "Memoria insufficiente per la separazione."
+    elif "sha-256" in lower or "checksum" in lower:
+        code, message = (
+            "model_corrupt",
+            "I file del modello non corrispondono al checksum SHA-256 pubblicato.",
+        )
+    elif download:
+        code, message = "model_download_failed", f"Download del modello non riuscito: {text[:300]}"
+    else:
+        code, message = "separation_failed", f"Separazione non riuscita: {text[:300]}"
+    return {"ok": False, "code": code, "error": message}
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="app.separation.runner")
     sub = parser.add_subparsers(dest="cmd", required=True)
@@ -172,20 +198,10 @@ def main(argv: list[str] | None = None) -> int:
         result = {
             "ok": False,
             "code": "out_of_memory",
-            "error": "Memoria insufficiente per la separazione: prova il profilo Leggero.",
+            "error": "Memoria insufficiente per la separazione.",
         }
     except Exception as exc:
-        text = str(exc)
-        oom = "out of memory" in text.lower()
-        result = {
-            "ok": False,
-            "code": "out_of_memory" if oom else "separation_failed",
-            "error": (
-                "Memoria della GPU insufficiente: prova con la CPU o il profilo Leggero."
-                if oom
-                else f"Separazione non riuscita: {text[:300]}"
-            ),
-        }
+        result = _classify(exc, download=ns.cmd == "download")
     sys.stdout.write(json.dumps(result) + "\n")
     sys.stdout.flush()
     return 0 if result.get("ok") else 1

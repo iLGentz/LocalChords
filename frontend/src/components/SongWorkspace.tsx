@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 import type { BeatGrid, LoopState, TrackSpec } from "@/audio/engine";
 import { AnalysisPanel } from "@/components/AnalysisPanel";
@@ -17,6 +17,7 @@ import { usePlayer, usePlayerTime } from "@/hooks/usePlayer";
 import { usePlayerShortcuts } from "@/hooks/usePlayerShortcuts";
 import { useStems } from "@/hooks/useStems";
 import { api, apiGet, asApiError, type ApiError, type ChordEvent, type Song } from "@/lib/api";
+import { clampLayout, DEFAULT_LYRICS_LAYOUT, type LyricsLayout } from "@/lib/lyricsLayout";
 import { displayChord, keyName, parseKey, transposeKey, type DisplayedChord } from "@/lib/music";
 
 interface SongWorkspaceProps {
@@ -26,11 +27,16 @@ interface SongWorkspaceProps {
   onReanalyze: () => void;
 }
 
+/** Preferenze di visualizzazione (`/settings/display`): il PUT le sostituisce tutte. */
 interface DisplayPrefs {
   notation: PracticeView["notation"];
   instrument: PracticeView["instrument"];
   compact: boolean;
+  lyrics_font_px: number;
+  lyrics_height_px: number;
 }
+
+const LYRICS_SAVE_DELAY_MS = 400;
 
 /** Brano pronto: player, waveform, mixer, trasposizione, accordi, diagrammi, testi, tab. */
 export function SongWorkspace({ song, busy, onChanged, onReanalyze }: SongWorkspaceProps) {
@@ -49,11 +55,47 @@ export function SongWorkspace({ song, busy, onChanged, onReanalyze }: SongWorksp
     instrument: "guitar",
     compact: false,
   });
+  const [lyricsLayout, setLyricsLayout] = useState<LyricsLayout>(DEFAULT_LYRICS_LAYOUT);
+  /** Ultime preferenze note: ogni PUT le invia tutte, così non se ne azzera nessuna. */
+  const displayRef = useRef<DisplayPrefs>({
+    notation: "american",
+    instrument: "guitar",
+    compact: false,
+    lyrics_font_px: DEFAULT_LYRICS_LAYOUT.fontPx,
+    lyrics_height_px: DEFAULT_LYRICS_LAYOUT.heightPx,
+  });
   useEffect(() => {
     void apiGet<DisplayPrefs>("/settings/display")
-      .then((p) => setView((v) => ({ ...v, ...p })))
+      .then((p) => {
+        displayRef.current = { ...displayRef.current, ...p };
+        setView((v) => ({ ...v, notation: p.notation, instrument: p.instrument, compact: p.compact }));
+        setLyricsLayout(clampLayout({ fontPx: p.lyrics_font_px, heightPx: p.lyrics_height_px }));
+      })
       .catch(() => undefined);
   }, []);
+
+  const saveDisplay = useCallback((patch: Partial<DisplayPrefs>) => {
+    displayRef.current = { ...displayRef.current, ...patch };
+    void api("PUT", "/settings/display", displayRef.current).catch((e: unknown) =>
+      setError(asApiError(e)),
+    );
+  }, []);
+
+  // Dimensione del testo: anteprima immediata, salvataggio quando l'utente si ferma.
+  const lyricsSaveTimer = useRef<number | undefined>(undefined);
+  const changeLyricsLayout = useCallback(
+    (layout: LyricsLayout) => {
+      const next = clampLayout(layout);
+      setLyricsLayout(next);
+      window.clearTimeout(lyricsSaveTimer.current);
+      lyricsSaveTimer.current = window.setTimeout(
+        () => saveDisplay({ lyrics_font_px: next.fontPx, lyrics_height_px: next.heightPx }),
+        LYRICS_SAVE_DELAY_MS,
+      );
+    },
+    [saveDisplay],
+  );
+  useEffect(() => () => window.clearTimeout(lyricsSaveTimer.current), []);
 
   const changeView = useCallback(
     (patch: Partial<PracticeView>) => {
@@ -67,16 +109,12 @@ export function SongWorkspace({ song, busy, onChanged, onReanalyze }: SongWorksp
           }).catch((e: unknown) => setError(asApiError(e)));
         }
         if ("notation" in patch || "instrument" in patch || "compact" in patch) {
-          void api("PUT", "/settings/display", {
-            notation: next.notation,
-            instrument: next.instrument,
-            compact: next.compact,
-          }).catch((e: unknown) => setError(asApiError(e)));
+          saveDisplay({ notation: next.notation, instrument: next.instrument, compact: next.compact });
         }
         return next;
       });
     },
-    [song.id],
+    [song.id, saveDisplay],
   );
 
   const settings = useMemo(
@@ -214,7 +252,14 @@ export function SongWorkspace({ song, busy, onChanged, onReanalyze }: SongWorksp
             compact={view.compact}
             onExempt={onExempt}
           >
-            <LyricsPanel song={song} time={time} onSeek={seek} chordLabel={chordLabel} />
+            <LyricsPanel
+              song={song}
+              time={time}
+              onSeek={seek}
+              chordLabel={chordLabel}
+              layout={lyricsLayout}
+              onLayoutChange={changeLyricsLayout}
+            />
             <TabsPanel
               song={song}
               downbeats={downbeats}

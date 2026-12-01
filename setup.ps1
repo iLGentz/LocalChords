@@ -8,8 +8,10 @@
   3. crea l'ambiente .venv e installa le dipendenze;
   4. rileva GPU NVIDIA e registra il runtime scelto in .env;
   5. scarica FFmpeg portabile in tools\ffmpeg (verificandone lo SHA-256);
-  6. compila l'interfaccia (serve Node.js solo qui);
-  7. applica le migrazioni del database.
+  6. compila l'interfaccia: usa Node.js se presente e abbastanza recente, altrimenti
+     scarica in tools\node la LTS compatibile con il progetto (verificandone lo SHA-256);
+  7. applica le migrazioni del database;
+  8. installa i modelli di separazione in data\models\separation (SHA-256 verificato).
 
 .PARAMETER Runtime
   auto (predefinito: NVIDIA se nvidia-smi risponde), cpu, nvidia.
@@ -21,6 +23,9 @@
   Installa anche gli strumenti di sviluppo (pytest, mypy, ruff).
 .PARAMETER YouTube
   Installa e attiva l'adapter YouTube (yt-dlp e Deno). Disattivato di default.
+.PARAMETER Models
+  Modelli di separazione da installare: auto (predefinito: HT-Demucs 6 stem, più
+  BS-RoFormer SW se c'è una GPU NVIDIA con CUDA e almeno 8 GB), all (~755 MB), none.
 #>
 [CmdletBinding()]
 param(
@@ -29,7 +34,9 @@ param(
     [switch]$SkipFfmpeg,
     [switch]$SkipFrontend,
     [switch]$Dev,
-    [switch]$YouTube
+    [switch]$YouTube,
+    [ValidateSet('auto', 'all', 'none')]
+    [string]$Models = 'auto'
 )
 
 $ErrorActionPreference = 'Stop'
@@ -39,6 +46,9 @@ $ProgressPreference = 'SilentlyContinue'
 $Root = $PSScriptRoot
 $PythonVersion = '3.12'
 $FfmpegUrl = 'https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip'
+# Node.js: Vite 8 richiede 20.19+ o 22.12+, Vitest 22.12+. Si scarica la LTS del ramo $NodeMajor.
+$NodeMajor = 24
+$NodeMin = [version]'22.12.0'
 
 function Write-Step([string]$Text) { Write-Host "`n==> $Text" -ForegroundColor Cyan }
 function Write-Ok([string]$Text) { Write-Host "    $Text" -ForegroundColor Green }
@@ -68,6 +78,64 @@ function Set-EnvValue([string]$File, [string]$Key, [string]$Value) {
     }
     if (-not $found) { $out = @($out) + "$Key=$Value" }
     [IO.File]::WriteAllLines($File, [string[]]$out, (New-Object Text.UTF8Encoding($false)))
+}
+
+function Get-NodeVersion([string]$Exe) {
+    <# Versione di un eseguibile node (es. v24.22.1 -> 24.22.1), oppure $null. #>
+    try {
+        $out = (& $Exe -v 2>$null | Select-Object -First 1)
+        if ("$out" -match '^v(\d+\.\d+\.\d+)') { return [version]$Matches[1] }
+    } catch { }
+    return $null
+}
+
+function Resolve-Node {
+    <# Node.js >= $NodeMin già disponibile: quello nel PATH, poi la copia in tools\node. #>
+    $candidates = @()
+    $inPath = Get-Command node -ErrorAction SilentlyContinue | Select-Object -First 1
+    if ($inPath) { $candidates += $inPath.Source }
+    $candidates += (Join-Path $Root 'tools\node\node.exe')
+    foreach ($c in $candidates) {
+        if (-not (Test-Path $c)) { continue }
+        $v = Get-NodeVersion $c
+        if ($v -and $v -ge $NodeMin) { return $c }
+    }
+    return $null
+}
+
+function Install-PortableNode {
+    <# Scarica la LTS del ramo $NodeMajor (zip ufficiale) in tools\node, verificandone lo SHA-256. #>
+    $index = Invoke-RestMethod -Uri 'https://nodejs.org/dist/index.json' -UseBasicParsing
+    $release = $index | Where-Object { $_.version -like "v$NodeMajor.*" -and $_.lts } | Select-Object -First 1
+    if (-not $release) { throw "Nessuna release LTS Node.js $NodeMajor trovata." }
+    $ver = $release.version
+    $zipName = "node-$ver-win-x64.zip"
+    $base = "https://nodejs.org/dist/$ver"
+    $tmp = Join-Path ([IO.Path]::GetTempPath()) ("localchords-node-" + [guid]::NewGuid().ToString('N'))
+    New-Item -ItemType Directory -Path $tmp | Out-Null
+    try {
+        $zip = Join-Path $tmp $zipName
+        Write-Note "Scarico Node.js $ver"
+        Invoke-WebRequest -Uri "$base/$zipName" -OutFile $zip -UseBasicParsing
+        $sums = (Invoke-WebRequest -Uri "$base/SHASUMS256.txt" -UseBasicParsing).Content
+        $line = ($sums -split "`n" | ForEach-Object { $_.Trim() } | Where-Object { $_.EndsWith($zipName) } | Select-Object -First 1)
+        if (-not $line) { throw "SHA-256 di $zipName non trovato." }
+        $expected = $line.Split(' ')[0].ToLower()
+        $actual = (Get-FileHash $zip -Algorithm SHA256).Hash.ToLower()
+        if ($expected -ne $actual) { throw "Checksum Node.js non valido (atteso $expected, ottenuto $actual)." }
+        Write-Ok 'Checksum SHA-256 verificato'
+        Expand-Archive -Path $zip -DestinationPath (Join-Path $tmp 'x')
+        $inner = Get-ChildItem (Join-Path $tmp 'x') -Directory | Select-Object -First 1
+        if (-not (Test-Path (Join-Path $inner.FullName 'node.exe'))) { throw 'Archivio Node.js inatteso.' }
+        $nodeDir = Join-Path $Root 'tools\node'
+        if (Test-Path $nodeDir) { Remove-Item -Recurse -Force $nodeDir }
+        New-Item -ItemType Directory -Force -Path (Split-Path $nodeDir) | Out-Null
+        Move-Item $inner.FullName $nodeDir
+        Write-Ok "Node.js $ver installato in $nodeDir"
+    } finally {
+        Remove-Item -Recurse -Force $tmp -ErrorAction SilentlyContinue
+    }
+    return (Join-Path $Root 'tools\node\node.exe')
 }
 
 Set-Location $Root
@@ -194,22 +262,46 @@ $frontend = Join-Path $Root 'frontend'
 $dist = Join-Path $frontend 'dist\index.html'
 if ($SkipFrontend) {
     Write-Note 'Compilazione saltata (-SkipFrontend).'
-} elseif (Get-Command npm -ErrorAction SilentlyContinue) {
-    Push-Location $frontend
-    try {
-        if (Test-Path 'package-lock.json') { Invoke-Native npm @('ci', '--no-fund', '--no-audit') }
-        else { Invoke-Native npm @('install', '--no-fund', '--no-audit') }
-        Invoke-Native npm @('run', 'build')
-    } finally { Pop-Location }
-    Write-Ok 'Interfaccia compilata'
-} elseif (Test-Path $dist) {
-    Write-Note 'Node.js non trovato: uso l''interfaccia già compilata.'
 } else {
-    throw 'Node.js non trovato e interfaccia non compilata. Installa Node.js LTS (winget install OpenJS.NodeJS.LTS).'
+    $node = Resolve-Node
+    if ($node) {
+        Write-Ok "Node.js $(Get-NodeVersion $node) ($node)"
+    } else {
+        Write-Note "Node.js >= $NodeMin non trovato: scarico la LTS $NodeMajor compatibile."
+        try { $node = Install-PortableNode }
+        catch { Write-Note "Download di Node.js non riuscito: $($_.Exception.Message)" }
+    }
+    if ($node) {
+        $env:Path = (Split-Path $node) + ';' + $env:Path
+        Push-Location $frontend
+        try {
+            if (Test-Path 'package-lock.json') { Invoke-Native npm @('ci', '--no-fund', '--no-audit') }
+            else { Invoke-Native npm @('install', '--no-fund', '--no-audit') }
+            Invoke-Native npm @('run', 'build')
+        } finally { Pop-Location }
+        Write-Ok 'Interfaccia compilata'
+    } elseif (Test-Path $dist) {
+        Write-Note 'Uso l''interfaccia già compilata.'
+    } else {
+        throw 'Node.js non disponibile e interfaccia non compilata. Installa Node.js LTS (winget install OpenJS.NodeJS.LTS) e riesegui setup.ps1.'
+    }
 }
 
 # ------------------------------------------------------------------------ database
 Write-Step 'Database'
 Invoke-Native $venvPython @('-m', 'app.db.migrate')
+
+# ------------------------------------------------------------- modelli di separazione
+Write-Step "Modelli di separazione ($Models)"
+if ($Models -eq 'none') {
+    Write-Note 'Nessun modello installato (-Models none): si potranno scaricare dalle Impostazioni.'
+} else {
+    & $venvPython -m app.separation.install --models $Models
+    if ($LASTEXITCODE -ne 0) {
+        Write-Note 'Alcuni modelli non sono stati installati: riesegui setup.ps1 oppure scaricali dalle Impostazioni.'
+    } else {
+        Write-Ok 'Modelli installati e verificati'
+    }
+}
 
 Write-Host "`nInstallazione completata. Avvia LocalChords con LocalChords.bat" -ForegroundColor Green

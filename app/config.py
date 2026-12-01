@@ -56,6 +56,9 @@ class Settings(BaseSettings):
     installed_runtime: InstalledRuntime = InstalledRuntime.CPU
     device: DevicePreference = DevicePreference.AUTO
     cpu_threads: int = Field(default=0, ge=0, description="0 = automatico")
+    separation_model: str = Field(
+        default="auto", description="auto oppure l'id di un modello di separazione"
+    )
 
     max_upload_mb: int = Field(default=500, ge=1)
     youtube_enabled: bool = False

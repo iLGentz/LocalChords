@@ -47,7 +47,7 @@ Decisioni prese il 24/11/2026, che sostituiscono le parti corrispondenti di `BRI
 | **Bilanciato** | BS-RoFormer SW su ONNX DirectML | medium | librosa | Qualsiasi GPU DX12 (AMD, Intel, NVIDIA) |
 | **Massima qualità** | BS-RoFormer SW su CUDA | large-v3-turbo | SongFormer | NVIDIA con almeno 8 GB di VRAM |
 
-- I modelli si scaricano **su richiesta**, solo quelli del profilo scelto, mostrando prima la dimensione. Si possono eliminare dalle impostazioni.
+- I modelli di separazione si installano **con il setup** (`setup.ps1 -Models auto|all|none`, SHA-256 verificato), non durante l'uso. Modello **Automatico** di default (il migliore installato e utilizzabile su questo hardware), scelta manuale nelle impostazioni e per brano. I modelli Whisper restano su richiesta, mostrando prima la dimensione. Tutti si possono eliminare dalle impostazioni. *(Aggiornato il 01/12/2026, vedi DECISIONI.)*
 - `setup.ps1` chiede (o rileva) **CPU** oppure **NVIDIA** e installa solo il runtime necessario: PyTorch CPU, CUDA o nessun PyTorch se bastano i modelli ONNX.
 
 ## 4. Ottimizzazione del peso

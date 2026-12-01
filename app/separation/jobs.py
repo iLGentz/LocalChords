@@ -13,7 +13,7 @@ import importlib.util
 import logging
 import shutil
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from functools import partial
 from pathlib import Path
 from typing import Any
@@ -35,18 +35,20 @@ from app.db.models import (
 )
 from app.db.session import Database
 from app.errors import AppError
-from app.hardware import Device, Profile, detect
+from app.hardware import Device, HardwareInfo, Profile, detect
 from app.importing.service import ANALYZE, DOWNLOAD_MODEL, SEPARATE
 from app.preferences import load as load_prefs
 from app.separation.models import (
     DEFAULT_RATIOS,
     MODELS,
     ModelSpec,
+    corrupted_files,
+    installed_ids,
     is_installed,
-    model_for_profile,
     models_dir,
 )
 from app.separation.runner import run_child
+from app.separation.selection import Candidate, Facts, choose
 from app.storage.files import Storage, remove_tree
 from app.worker.context import JobContext, JobError
 from app.worker.registry import HandlerRegistry
@@ -64,6 +66,10 @@ class SeparationPlan:
     model_installed: bool
     eta_s: float | None
     note: str | None
+    automatic: bool = True
+    reason: str = ""
+    candidates: list[Candidate] = field(default_factory=list)
+    skipped: list[tuple[str, str]] = field(default_factory=list)
 
 
 def _ffmpeg_dirs(settings: Settings) -> list[Path]:
@@ -75,6 +81,17 @@ def runtime_installed() -> bool:
     return importlib.util.find_spec("audio_separator") is not None
 
 
+def _profile_constraint(wanted: str, hw: HardwareInfo) -> tuple[Profile | None, str | None]:
+    """Profilo salvato → vincolo sui modelli (``None`` = nessun vincolo)."""
+    if wanted == "auto":
+        return None, None
+    profile = Profile(wanted)
+    info = next((p for p in hw.profiles if p.id is profile), None)
+    if info is not None and not info.available and profile is not Profile.MAX:
+        return None, f"Profilo «{info.label}» non disponibile su questo PC: scelta automatica."
+    return profile, None
+
+
 def plan_separation(
     settings: Settings,
     db: Database,
@@ -82,6 +99,8 @@ def plan_separation(
     *,
     device: str | None = None,
     profile: str | None = None,
+    model: str | None = None,
+    exclude: frozenset[tuple[str, Device]] = frozenset(),
 ) -> SeparationPlan:
     """Sceglie modello e dispositivo da preferenze, hardware ed eventuali scelte del job."""
     if not runtime_installed():
@@ -91,38 +110,28 @@ def plan_separation(
         )
     prefs = load_prefs(db, settings)
     hw = detect()
-    available = {p.id: p for p in hw.profiles if p.available}
-    wanted = profile or prefs.profile
-    chosen = hw.recommended if wanted == "auto" else Profile(wanted)
-    note = None
-    if chosen not in available:
-        if Profile.LIGHT not in available:
-            raise AppError("separation_unavailable", "Nessun profilo di separazione disponibile.")
-        note = f"Profilo «{chosen.value}» non disponibile su questo PC: uso il profilo Leggero."
-        chosen = Profile.LIGHT
-
-    wanted_device = device or prefs.device.value
-    if wanted_device == "nvidia":
-        if not hw.cuda_ready:
-            raise AppError(
-                "gpu_unavailable",
-                "GPU NVIDIA non disponibile: controlla il driver o scegli Solo CPU.",
-            )
-        resolved = Device.CUDA
-    elif wanted_device == "cpu":
-        resolved = Device.CPU
-    else:
-        resolved = Device.CUDA if hw.cuda_ready else Device.CPU
-
-    model = model_for_profile(chosen)
-    ratio = measured_ratio(db, model.id, resolved)
+    facts = Facts.from_hardware(hw, installed_ids(settings.data_dir))
+    model_pref = model or prefs.separation_model
+    constraint, note = _profile_constraint(profile or prefs.profile, hw)
+    choice = choose(
+        facts,
+        model_pref=model_pref,
+        device_pref=device or prefs.device.value,
+        profile=constraint,
+        exclude=exclude,
+    )
+    ratio = measured_ratio(db, choice.model.id, choice.device)
     return SeparationPlan(
-        model=model,
-        device=resolved,
-        profile=chosen,
-        model_installed=is_installed(model, settings.data_dir),
+        model=choice.model,
+        device=choice.device,
+        profile=Profile.LIGHT if Profile.LIGHT in choice.model.profiles else Profile.MAX,
+        model_installed=is_installed(choice.model, settings.data_dir),
         eta_s=ratio * duration_s if duration_s else None,
-        note=note,
+        note=choice.note or note,
+        automatic=choice.automatic,
+        reason=choice.reason,
+        candidates=choice.candidates,
+        skipped=choice.skipped,
     )
 
 
@@ -194,6 +203,8 @@ def run_download(settings: Settings, db: Database, ctx: JobContext) -> None:
                 whisper.alias,
                 "--model-dir",
                 str(whisper_dir(settings.data_dir, whisper)),
+                "--expected-mb",
+                str(whisper.size_mb),
             ],
             cpu_only=True,
             on_progress=lambda f: ctx.progress(f),
@@ -227,31 +238,15 @@ def run_separation(settings: Settings, db: Database, ctx: JobContext) -> None:
         "plan",
         lambda: _plan_dict(settings, db, duration, ctx.payload),
     )
-    spec = MODELS[plan_data["model_id"]]
-    device = Device(plan_data["device"])
-
-    ctx.stage(JobStatus.SEPARATING, "model", f"Modello {spec.label}")
-    if not is_installed(spec, settings.data_dir):
-        if not ctx.payload.get("allow_download"):
-            raise JobError(
-                "model_missing",
-                f"Il modello {spec.label} (~{spec.size_mb} MB) non è scaricato.",
-                {"model_id": spec.id, "size_mb": spec.size_mb},
-            )
-        ctx.stage(JobStatus.DOWNLOADING, "model", f"Download di {spec.label} (~{spec.size_mb} MB)")
-        _download(settings, ctx, spec, (0.0, 0.2))
+    log.info("modello di separazione scelto", extra={"song_id": song_id, **plan_data})
 
     work = storage.root / "stems" / song_id / "_work"
-    eta = plan_data.get("eta_s")
-    ctx.stage(
-        JobStatus.SEPARATING,
-        "separate",
-        f"Separazione in 6 stem con {spec.label} ({'GPU' if device is Device.CUDA else 'CPU'})",
-    )
     outputs: dict[str, Any] = ctx.run_phase(
         "separate",
-        lambda: _separate(settings, ctx, spec, device, mix, work, eta),
+        lambda: _separate_with_fallback(settings, db, ctx, plan_data, mix, work, duration),
     )
+    spec = MODELS[str(outputs.get("model_id", plan_data["model_id"]))]
+    device = Device(str(outputs.get("device", plan_data["device"])))
 
     ctx.stage(JobStatus.SEPARATING, "save", "Salvataggio degli stem")
     ctx.run_phase("save", lambda: _save(db, storage, song_id, spec, outputs, work))
@@ -274,8 +269,124 @@ def _plan_dict(
         duration,
         device=payload.get("device"),
         profile=payload.get("profile"),
+        model=payload.get("model"),
     )
-    return {"model_id": plan.model.id, "device": plan.device.value, "eta_s": plan.eta_s}
+    return {
+        "model_id": plan.model.id,
+        "device": plan.device.value,
+        "eta_s": plan.eta_s,
+        "automatic": plan.automatic,
+        "reason": plan.reason,
+        "skipped": [list(x) for x in plan.skipped],
+    }
+
+
+FALLBACK_CODES = frozenset({"vram_insufficient", "out_of_memory", "model_corrupt"})
+"""Errori per cui la scelta automatica prova il modello o dispositivo successivo."""
+MAX_FALLBACKS = 2
+
+
+def _ensure_model(settings: Settings, ctx: JobContext, spec: ModelSpec) -> None:
+    """Il modello deve essere installato e integro; si scarica solo se l'utente ha confermato."""
+    allow = bool(ctx.payload.get("allow_download"))
+    if not is_installed(spec, settings.data_dir):
+        if not allow:
+            raise JobError(
+                "model_missing",
+                f"Il modello {spec.label} (~{spec.size_mb} MB) non è installato.",
+                {"model_id": spec.id, "size_mb": spec.size_mb},
+            )
+        ctx.stage(JobStatus.DOWNLOADING, "model", f"Download di {spec.label} (~{spec.size_mb} MB)")
+        _download(settings, ctx, spec, (0.0, 0.2))
+    ctx.stage(JobStatus.SEPARATING, "model", f"Verifica del modello {spec.label}")
+    bad = corrupted_files(spec, settings.data_dir)
+    if not bad:
+        return
+    if not allow:
+        raise JobError(
+            "model_corrupt",
+            f"I file del modello {spec.label} sono danneggiati (SHA-256 diverso da quello "
+            "pubblicato): scaricalo di nuovo dalle Impostazioni o con setup.ps1 -Models.",
+            {"model_id": spec.id, "files": bad},
+        )
+    directory = models_dir(settings.data_dir)
+    for name in bad:
+        (directory / name).unlink(missing_ok=True)
+    ctx.stage(JobStatus.DOWNLOADING, "model", f"Nuovo download di {spec.label}")
+    _download(settings, ctx, spec, (0.0, 0.2))
+    if corrupted_files(spec, settings.data_dir):
+        raise JobError(
+            "model_corrupt",
+            f"Il modello {spec.label} risulta ancora danneggiato dopo il download.",
+            {"model_id": spec.id},
+        )
+
+
+def _separate_with_fallback(
+    settings: Settings,
+    db: Database,
+    ctx: JobContext,
+    plan_data: dict[str, Any],
+    mix: Path,
+    work: Path,
+    duration: float,
+) -> dict[str, Any]:
+    spec = MODELS[str(plan_data["model_id"])]
+    device = Device(str(plan_data["device"]))
+    eta: float | None = plan_data.get("eta_s")
+    excluded: set[tuple[str, Device]] = set()
+    notes: list[str] = []
+    while True:
+        try:
+            _ensure_model(settings, ctx, spec)
+            ctx.stage(
+                JobStatus.SEPARATING,
+                "separate",
+                f"Separazione in 6 stem con {spec.label} "
+                f"({'GPU' if device is Device.CUDA else 'CPU'})",
+            )
+            out = _separate(settings, ctx, spec, device, mix, work, eta)
+        except AppError as exc:
+            if (
+                not plan_data.get("automatic")
+                or exc.code not in FALLBACK_CODES
+                or len(excluded) >= MAX_FALLBACKS
+            ):
+                raise
+            excluded.add((spec.id, device))
+            try:
+                nxt = plan_separation(
+                    settings,
+                    db,
+                    duration,
+                    device=ctx.payload.get("device"),
+                    profile=ctx.payload.get("profile"),
+                    exclude=frozenset(excluded),
+                )
+            except AppError:
+                raise exc from None
+            if not nxt.model_installed or (nxt.model.id, nxt.device) in excluded:
+                raise exc from None  # nessun download a sorpresa durante il fallback
+            note = (
+                f"{spec.label} ({device.value}) non riuscito: {exc.message} "
+                f"Uso {nxt.model.label} ({nxt.device.value})."
+            )
+            log.warning(
+                "fallback della separazione",
+                extra={
+                    "failed_model": spec.id,
+                    "failed_device": device.value,
+                    "code": exc.code,
+                    "next_model": nxt.model.id,
+                    "next_device": nxt.device.value,
+                },
+            )
+            notes.append(note)
+            ctx.stage(JobStatus.SEPARATING, "separate", note)
+            spec, device, eta = nxt.model, nxt.device, nxt.eta_s
+            continue
+        out.update(model_id=spec.id, device=device.value, fallback_notes=notes)
+        return out
 
 
 def _separate(

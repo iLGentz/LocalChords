@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 
+import { SeparationModelPicker } from "@/components/SeparationModelPicker";
 import { Button, Notice } from "@/components/ui";
 import {
   api,
@@ -12,6 +13,7 @@ import {
   type StemInfo,
 } from "@/lib/api";
 import { formatBytes, formatEta } from "@/lib/format";
+import { AUTO_MODEL, describeChoice } from "@/lib/separation";
 
 export const STEM_LABEL: Record<StemInfo["type"], string> = {
   vocals: "Voce",
@@ -83,7 +85,10 @@ export function StemsPanel({ song, stems, onChanged }: StemsPanelProps) {
 
 function SeparateForm({ song, onStarted }: { song: Song; onStarted: () => void }) {
   const [device, setDevice] = useState<DeviceChoice>("auto");
+  /** null = come nelle Impostazioni (diventa "auto" o un id appena arriva il primo piano). */
+  const [model, setModel] = useState<string | null>(null);
   const [plan, setPlan] = useState<SeparationPlan | null>(null);
+  const [autoPlan, setAutoPlan] = useState<SeparationPlan | null>(null);
   const [error, setError] = useState<ApiError | null>(null);
   const [busy, setBusy] = useState(false);
 
@@ -91,19 +96,40 @@ function SeparateForm({ song, onStarted }: { song: Song; onStarted: () => void }
     const controller = new AbortController();
     setPlan(null);
     setError(null);
-    apiGet<SeparationPlan>(`/songs/${song.id}/separation-plan?device=${device}`, controller.signal)
-      .then(setPlan)
+    const query = `device=${device}${model ? `&model=${encodeURIComponent(model)}` : ""}`;
+    apiGet<SeparationPlan>(`/songs/${song.id}/separation-plan?${query}`, controller.signal)
+      .then((p) => {
+        setPlan(p);
+        if (model === null) setModel(p.automatic ? AUTO_MODEL : p.model_id);
+        if (p.automatic) setAutoPlan(p);
+      })
       .catch((e: unknown) => {
-        if (!controller.signal.aborted) setError(asApiError(e));
+        if (controller.signal.aborted) return;
+        setError(asApiError(e));
+        if (model === null) setModel(AUTO_MODEL); // preferenza salvata non utilizzabile qui
       });
     return () => controller.abort();
-  }, [song.id, device]);
+  }, [song.id, device, model]);
+
+  // La descrizione di «Automatico» serve anche quando è selezionato un modello manuale.
+  useEffect(() => {
+    if (model === null || model === AUTO_MODEL) return;
+    const controller = new AbortController();
+    apiGet<SeparationPlan>(
+      `/songs/${song.id}/separation-plan?device=${device}&model=${AUTO_MODEL}`,
+      controller.signal,
+    )
+      .then(setAutoPlan)
+      .catch(() => undefined);
+    return () => controller.abort();
+  }, [song.id, device, model]);
 
   const start = async (): Promise<void> => {
     setBusy(true);
     try {
       await api("POST", `/songs/${song.id}/separate`, {
         device,
+        model: model ?? undefined,
         allow_download: plan ? !plan.model_installed : false,
       });
       onStarted();
@@ -132,17 +158,29 @@ function SeparateForm({ song, onStarted }: { song: Song; onStarted: () => void }
           <option value="cpu">Solo CPU</option>
         </select>
       </label>
+      {model !== null && (
+        <SeparationModelPicker
+          name={`separation-model-${song.id}`}
+          legend="Modello per questo brano"
+          value={model}
+          onChange={setModel}
+          autoPlan={autoPlan ?? (plan?.automatic ? plan : null)}
+          compact
+        />
+      )}
       {error && <Notice tone="error">{error.message}</Notice>}
       {plan && (
         <div className="flex flex-wrap items-center justify-between gap-3 rounded-md bg-ground px-3 py-2">
           <div className="text-xs text-ink-muted">
-            <p>
-              {plan.model_label} su {plan.device === "cuda" ? "GPU" : "CPU"} · tempo stimato{" "}
-              {formatEta(plan.eta_s) ?? "—"}
-            </p>
+            <p>{describeChoice(plan)}</p>
+            <p>Tempo stimato {formatEta(plan.eta_s) ?? "—"}</p>
+            {!plan.model_commercial_use && (
+              <p className="text-warn">Licenza {plan.model_license}: solo uso non commerciale.</p>
+            )}
             {!plan.model_installed && (
               <p className="text-warn">
-                Prima verrà scaricato il modello (circa {plan.model_size_mb} MB, licenza {plan.model_license}).
+                Il modello non è installato: verrà scaricato ora (circa {plan.model_size_mb} MB). Per
+                installarli tutti in anticipo: setup.ps1 -Models all.
               </p>
             )}
             {plan.note && <p>{plan.note}</p>}

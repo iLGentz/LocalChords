@@ -107,3 +107,72 @@ test("tema chiaro e pagina impostazioni", async ({ page }) => {
   await expect(page.getByRole("heading", { name: "Modelli di separazione" })).toBeVisible();
   await expect(page.getByRole("heading", { name: "Spazio su disco" })).toBeVisible();
 });
+
+test("modello di separazione: automatico spiegato e scelta manuale salvata", async ({ page }) => {
+  await page.goto("/");
+  await page.getByRole("button", { name: "Impostazioni" }).first().click();
+  const group = page.getByRole("group", { name: "Modello di separazione" });
+  const auto = group.getByRole("radio", { name: /Automatico/ });
+  await expect(auto).toBeVisible();
+  await expect(group.getByText(/^Verrà usato: .+ su (GPU|CPU)/)).toBeVisible();
+  // HT-Demucs 6 stem è utilizzabile su qualunque PC: la scelta manuale viene salvata
+  const demucs = group.getByRole("radio", { name: /HT-Demucs 6 stem/ });
+  await demucs.check();
+  await expect(page.getByRole("status").filter({ hasText: "Salvato." })).toBeVisible();
+  await page.reload();
+  await page.getByRole("button", { name: "Impostazioni" }).first().click();
+  await expect(
+    page.getByRole("group", { name: "Modello di separazione" }).getByRole("radio", { name: /HT-Demucs 6 stem/ }),
+  ).toBeChecked();
+  // BS-RoFormer SW mostra sempre l'avviso di licenza non commerciale
+  await expect(group.getByText("non commerciale").first()).toBeVisible();
+  await page.getByRole("group", { name: "Modello di separazione" }).getByRole("radio", { name: /Automatico/ }).check();
+  await expect(page.getByRole("status").filter({ hasText: "Salvato." })).toBeVisible();
+});
+
+test("finestra del testo: dimensione e altezza regolabili e salvate", async ({ page }) => {
+  await openFirstSong(page);
+  const list = page.getByRole("list", { name: "Testo sincronizzato" });
+  // Serve un brano con il testo (karaoke): il brano sintetico di default non ne ha.
+  test.skip((await list.count()) === 0, "nessun brano con testo sincronizzato nell'istanza");
+
+  const slider = page.getByRole("slider", { name: "Dimensione del testo" });
+  const handle = page.getByRole("separator", { name: "Altezza della finestra del testo" });
+  // Torna ai predefiniti, se un'esecuzione precedente li ha cambiati
+  const reset = page.getByRole("button", { name: "Predefinite" });
+  if (await reset.isEnabled()) await reset.click();
+  await expect(slider).toHaveValue("16");
+  await expect(handle).toHaveAttribute("aria-valuenow", "448");
+
+  // font: tastiera sul cursore, anteprima immediata, limiti
+  await slider.focus();
+  await page.keyboard.press("ArrowRight");
+  await page.keyboard.press("ArrowRight");
+  await expect(slider).toHaveValue("18");
+  await expect(list).toHaveCSS("font-size", "18px");
+  await page.keyboard.press("End");
+  await expect(slider).toHaveValue("32");
+  await expect(page.getByRole("button", { name: "Ingrandisci il testo" })).toBeDisabled();
+
+  // altezza: frecce e Home/Fine sulla maniglia
+  await handle.focus();
+  await page.keyboard.press("ArrowDown");
+  await expect(handle).toHaveAttribute("aria-valuenow", "464");
+  await expect(list).toHaveCSS("max-height", "464px");
+  await page.keyboard.press("Home");
+  await expect(handle).toHaveAttribute("aria-valuenow", "192");
+
+  // clic su una parola: resta cliccabile anche a dimensione massima
+  const word = list.getByRole("button").first();
+  await expect(word).toBeVisible();
+
+  // persistenza tra le sessioni
+  await page.waitForTimeout(700); // salvataggio con ritardo di 400 ms
+  await openFirstSong(page);
+  await expect(page.getByRole("slider", { name: "Dimensione del testo" })).toHaveValue("32");
+  await expect(
+    page.getByRole("separator", { name: "Altezza della finestra del testo" }),
+  ).toHaveAttribute("aria-valuenow", "192");
+  await page.getByRole("button", { name: "Predefinite" }).click();
+  await page.waitForTimeout(700);
+});

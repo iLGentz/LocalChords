@@ -282,6 +282,8 @@ export interface ProcessingPreferences {
   device: DeviceChoice;
   profile: ProfileChoice;
   auto_separate: boolean;
+  /** "auto" (il migliore utilizzabile) o l'id di un modello di separazione. */
+  separation_model: string;
 }
 
 export interface ProfileInfo {
@@ -326,6 +328,11 @@ export interface ModelInfo {
   license: string;
   commercial_use: boolean;
   profiles: string[];
+  kind: "separation" | "whisper";
+  quality_rank: number | null;
+  stems: number | null;
+  min_vram_mb: number | null;
+  tradeoffs: string | null;
   installed: boolean;
   size_on_disk: number;
   download_job: Job | null;
@@ -357,16 +364,37 @@ export interface StemInfo {
   url: string;
 }
 
+export interface ModelCandidate {
+  id: string;
+  label: string;
+  installed: boolean;
+  /** Utilizzabile su questo hardware (anche se va ancora scaricato). */
+  usable: boolean;
+  device: "cpu" | "cuda" | null;
+  /** Perché non è utilizzabile o non installato, oppure un avviso (es. lento su CPU). */
+  reason: string | null;
+  commercial_use: boolean;
+  license: string;
+  tradeoffs: string;
+  quality_rank: number;
+}
+
 export interface SeparationPlan {
   model_id: string;
   model_label: string;
   model_size_mb: number;
   model_installed: boolean;
   model_license: string;
+  model_commercial_use: boolean;
   device: "cpu" | "cuda";
   profile: string;
   eta_s: number | null;
   note: string | null;
+  /** Scelta automatica (true) o modello scelto a mano. */
+  automatic: boolean;
+  /** «Verrà usato X perché <reason>». */
+  reason: string;
+  candidates: ModelCandidate[];
 }
 
 export interface LyricWord {
@@ -405,7 +433,15 @@ export interface Lyrics {
   note: "lrclib_disabled" | "lrclib_error" | "not_found" | null;
   language: string | null;
   lrclib_enabled: boolean;
-  whisper: { model_id: string; label: string; size_mb: number; installed: boolean; device: string };
+  whisper: {
+    model_id: string;
+    label: string;
+    size_mb: number;
+    installed: boolean;
+    device: string;
+    /** Download del modello in corso, anche se avviato dalle impostazioni. */
+    download_job: Job | null;
+  };
   can_undo: boolean;
   can_redo: boolean;
   job: Job | null;

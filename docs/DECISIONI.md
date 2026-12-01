@@ -513,3 +513,108 @@ in `tests/.slowdata` (ignorata da git) per non riscaricarli.
 ### Playwright con Edge di sistema
 I test end-to-end usano `channel: "msedge"`, già presente in Windows (lo stesso motore di
 WebView2 usato dall'app): nessun browser da scaricare.
+
+## Modelli di separazione: catalogo, setup e scelta automatica (01/12/2026)
+
+### Solo i modelli a 6 stem
+Nel catalogo di audio-separator 0.48.0 (verificato nel `.venv`: `models.json`,
+`models-scores.json`, `model-checksums.json` e l'elenco Demucs v4 che la libreria scarica da
+`download_checks.json`) producono i 6 stem del mixer solo **htdemucs_6s** (55,0 MB, MIT) e
+**BS-Roformer-SW** (699,4 MB, `num_stems: 6` nello yaml; licenza CC-BY-NC-SA-4.0 indicata
+dall'autore, non dalla libreria). Le dimensioni vengono dalle risposte HTTP dei file reali.
+I Demucs a 4 stem (htdemucs 84 MB, htdemucs_ft 4×84 MB, hdemucs_mmi 167 MB) **non sono
+inclusi**: servirebbe un ibrido (4 stem da un modello, chitarra e piano da htdemucs_6s,
+«altro» come residuo) con due passaggi e un residuo da ricostruire. Su GPU BS-RoFormer è
+migliore su tutto, e su CPU htdemucs_ft costa circa 4 volte il tempo per circa +1 dB SDR su
+3 stem soltanto. Gli altri Roformer/MDX/VR del catalogo separano solo voce e strumentale o
+fanno de-reverb e DrumSep. Approvato dall'utente.
+
+### Campi del catalogo
+`ModelSpec` ha ora `quality_rank`, `stems`, `devices`, `min_vram_mb`, `min_ram_gb`,
+`auto_on_cpu`, `tradeoffs`. Le soglie sono **stime prudenti, non misure**: 8 GB di VRAM per
+BS-RoFormer SW (la soglia storica del profilo Massima qualità), 2 GB per htdemucs_6s, 8 GB di
+RAM per BS-RoFormer su CPU. Vanno confermate sulla RTX 3080 Ti. `model_for_profile()` resta
+per compatibilità.
+
+### Installazione dal setup, non durante l'uso
+`setup.ps1 -Models auto|all|none` (predefinito `auto`) chiama
+`python -m app.separation.install`. Il download usa audio-separator, che **verifica già ogni
+file con lo SHA-256** di `model-checksums.json` (contiene tutti i file dei due modelli) e
+scrive su `.partial` prima di rinominare. Dopo il download il controllo viene ripetuto. Così
+non copiamo hash a mano in PowerShell e i checksum seguono la versione della libreria.
+`auto` installa htdemucs_6s e, se PyTorch vede CUDA con almeno 8 GB, anche BS-RoFormer SW.
+Un errore di download non interrompe il setup: lo segnala e si può rieseguire.
+`download_checks.json` (28 KB) ora fa parte dell'installazione: audio-separator lo legge a
+ogni caricamento del modello e, se manca, va in rete. Un modello senza quel file risulta
+quindi «non installato». Il download su richiesta resta solo come azione esplicita
+(Impostazioni, oppure il pulsante «Scarica e separa» con la dimensione).
+
+### Scelta automatica
+In `app/separation/selection.py`: funzioni pure su `Facts` (VRAM, PyTorch CUDA, RAM, modelli
+installati), testate con hardware simulato. I modelli si scorrono per `quality_rank`. Ognuno
+deve essere installato e utilizzabile: su GPU servono CUDA e VRAM sufficiente; su CPU vale
+solo se `auto_on_cpu` (BS-RoFormer su CPU è circa 6 volte la durata del brano: solo
+manuale) e con RAM sufficiente. Se nessun modello utilizzabile è installato si propone il
+migliore da scaricare, con conferma. Motivo e modelli scartati vanno nel log
+(`scelta automatica del modello di separazione`) e nella risposta del separation-plan.
+**Cambio di comportamento:** con profilo automatico e dispositivo «Solo CPU» su un PC con
+GPU prima veniva usato BS-RoFormer sulla CPU (lentissimo), ora si usa htdemucs_6s.
+
+### Preferenze e compatibilità
+Nuova preferenza `separation_model` (`auto` o un id) nella stessa tabella chiave/valore,
+senza migrazione: se manca vale `auto`, e un id salvato che non esiste più torna `auto`.
+Nuova variabile `LOCALCHORDS_SEPARATION_MODEL` come valore iniziale, come per
+`LOCALCHORDS_DEVICE`. Una scelta manuale prevale sul profilo. Con il modello automatico, un
+profilo salvato (Leggero o Massima qualità) limita la scelta ai suoi modelli; se il profilo
+non è utilizzabile sul PC si sceglie tra tutti e lo si dice nella nota.
+
+### Fallback ed errori
+Solo con la scelta automatica, e al massimo 2 volte. Se una separazione fallisce con
+`vram_insufficient`, `out_of_memory` o `model_corrupt`, si esclude la coppia
+(modello, dispositivo) e si ripete la scelta. Per un modello escluso su GPU si prova la sua
+versione su CPU, se ammessa. Il fallback non scarica mai: se il modello successivo non è
+installato si mostra l'errore originale. Una scelta manuale non viene cambiata in silenzio.
+Il processo figlio classifica gli errori (`_classify` in `runner.py`): «CUDA out of memory»
+diventa `vram_insufficient`, un mismatch SHA-256 diventa `model_corrupt`. Prima di separare,
+`corrupted_files()` confronta i pesi con gli SHA-256 pubblicati. Il risultato è in cache per
+percorso, dimensione e data di modifica: i circa 700 MB si leggono una sola volta per
+processo worker. Senza questo controllo audio-separator, trovando un file danneggiato, lo
+cancellerebbe e lo riscaricherebbe da solo.
+
+## Dimensione della finestra del testo (01/12/2026)
+
+### Quale finestra
+La «finestra del testo» è il karaoke di `LyricsPanel` (testo con gli accordi sopra le parole,
+scorrimento automatico, clic per saltare). `ChordSheet` è la griglia delle battute, senza
+parole, e non è stata toccata.
+
+### Due controlli separati
+Font e altezza sono separati perché rispondono a esigenze diverse: leggere da lontano
+(font) e vedere più o meno righe senza scorrere la pagina (altezza). Un solo «zoom» avrebbe
+costretto a ingrandire anche la finestra per leggere meglio. Il font è applicato
+all'elenco; parole e accordi usano `em` (accordi a 0,75 em, riga a 4/3). Così a 16 px
+l'aspetto è identico a prima: `text-base` per le parole, `text-xs` per gli accordi su una
+riga di 16 px, `max-h-[28rem]` = 448 px.
+
+### Limiti
+Font 12-32 px: sotto i 12 px gli accordi scendono a 9 px e non si leggono; a 32 px una
+parola lunga sta ancora nella colonna centrale con la finestra minima di 1280 px. Altezza
+192-1200 px (resta `max-height`, come prima): almeno 3-4 righe visibili al minimo, e oltre i
+1200 px la finestra supera lo schermo e la pagina scorre comunque. Gli stessi limiti sono
+validati dal backend (`DisplayPreferences`) e dal frontend (`lib/lyricsLayout.ts`, con test
+Vitest).
+
+### Persistenza
+Due nuove chiavi nelle preferenze di visualizzazione esistenti (`display.lyrics_font_px`,
+`display.lyrics_height_px`), senza migrazione: se mancano valgono i predefiniti. Il `PUT
+/settings/display` sostituisce tutti i campi, quindi `SongWorkspace` tiene l'ultima versione
+completa e la invia sempre per intero: cambiare la notazione non azzera più la dimensione del
+testo, e viceversa. Il salvataggio parte 400 ms dopo l'ultimo cambiamento, così trascinare la
+maniglia non genera una richiesta a ogni pixel. Se un valore salvato è fuori dai limiti, si
+scarta solo quello e le altre preferenze restano.
+
+### Accessibilità
+Il font si regola con un `input range` nativo, che si usa da tastiera con frecce e
+Home/Fine e ha `aria-valuetext` in pixel, più i pulsanti A−/A+. L'altezza segue il pattern
+ARIA «window splitter»: `role="separator"` focalizzabile con `aria-valuenow`, min e max,
+frecce, PagSu/PagGiù e Home/Fine.
