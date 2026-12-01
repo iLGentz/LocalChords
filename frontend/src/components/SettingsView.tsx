@@ -12,8 +12,10 @@ import {
   type ModelInfo,
   type ProcessingPreferences,
   type ProfileChoice,
+  type SeparationPlan,
   type StorageReport,
 } from "@/lib/api";
+import { SeparationModelPicker } from "@/components/SeparationModelPicker";
 import { THEME_LABEL, useTheme, type ThemeChoice } from "@/hooks/useTheme";
 import { formatBytes, formatEta } from "@/lib/format";
 
@@ -108,6 +110,29 @@ function ProcessingSection() {
       .catch((e: unknown) => setError(asApiError(e)));
   }, []);
   useEffect(() => load(false), [load]);
+
+  // Scelta automatica con le preferenze correnti: alimenta «Verrà usato: X perché Y».
+  const [autoPlan, setAutoPlan] = useState<SeparationPlan | null>(null);
+  const [autoError, setAutoError] = useState<ApiError | null>(null);
+  const device = prefs?.device;
+  const profile = prefs?.profile;
+  useEffect(() => {
+    if (!device || !profile || !report) return;
+    const controller = new AbortController();
+    setAutoError(null);
+    apiGet<SeparationPlan>(
+      `/system/separation-choice?model=auto&device=${device}&profile=${profile}`,
+      controller.signal,
+    )
+      .then(setAutoPlan)
+      .catch((e: unknown) => {
+        if (!controller.signal.aborted) {
+          setAutoPlan(null);
+          setAutoError(asApiError(e));
+        }
+      });
+    return () => controller.abort();
+  }, [device, profile, report]);
 
   const update = async (next: ProcessingPreferences): Promise<void> => {
     setPrefs(next);
@@ -210,6 +235,15 @@ function ProcessingSection() {
               );
             })}
           </fieldset>
+
+          <SeparationModelPicker
+            name="separation-model"
+            legend="Modello di separazione"
+            value={prefs.separation_model}
+            onChange={(m) => void update({ ...prefs, separation_model: m })}
+            autoPlan={autoPlan}
+          />
+          {autoError && <Notice tone="warn">{autoError.message}</Notice>}
 
           <label className="flex items-center gap-2">
             <input

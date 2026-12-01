@@ -6,7 +6,7 @@ from typing import Annotated, Literal
 
 from fastapi import APIRouter, Query, Response
 from fastapi.responses import FileResponse
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from sqlalchemy import select
 from starlette.concurrency import run_in_threadpool
 
@@ -26,8 +26,13 @@ from app.lyrics.models import (
 from app.preferences import ProcessingPreferences
 from app.preferences import load as load_prefs
 from app.preferences import save as save_prefs
-from app.separation.jobs import measured_ratio, runtime_installed
-from app.separation.models import MODELS, is_installed, models_dir, size_on_disk
+from app.separation.jobs import (
+    SeparationPlan,
+    measured_ratio,
+    plan_separation,
+    runtime_installed,
+)
+from app.separation.models import MODELS, by_quality, is_installed, models_dir, size_on_disk
 from app.storage import usage
 from app.storage.files import remove_tree
 
@@ -104,6 +109,11 @@ class ModelOut(BaseModel):
     license: str
     commercial_use: bool
     profiles: list[str]
+    kind: Literal["separation", "whisper"] = "separation"
+    quality_rank: int | None = None
+    stems: int | None = None
+    min_vram_mb: int | None = None
+    tradeoffs: str | None = None
     installed: bool
     size_on_disk: int
     download_job: JobOut | None
@@ -129,11 +139,15 @@ def list_models(settings: SettingsDep, db: DatabaseDep) -> list[ModelOut]:
             license=m.license,
             commercial_use=m.commercial_use,
             profiles=[p.value for p in m.profiles],
+            quality_rank=m.quality_rank,
+            stems=m.stems,
+            min_vram_mb=m.min_vram_mb,
+            tradeoffs=m.tradeoffs,
             installed=is_installed(m, settings.data_dir),
             size_on_disk=size_on_disk(m, settings.data_dir),
             download_job=JobOut.from_job(active[m.id]) if m.id in active else None,
         )
-        for m in MODELS.values()
+        for m in by_quality()
     ] + [
         ModelOut(
             id=w.id,
@@ -143,6 +157,7 @@ def list_models(settings: SettingsDep, db: DatabaseDep) -> list[ModelOut]:
             license=WHISPER_LICENSE,
             commercial_use=True,
             profiles=[p.value for p in w.profiles],
+            kind="whisper",
             installed=whisper_installed(w, settings.data_dir),
             size_on_disk=whisper_size_on_disk(w, settings.data_dir),
             download_job=JobOut.from_job(active[w.id]) if w.id in active else None,
@@ -273,21 +288,97 @@ class StemOut(BaseModel):
     url: str
 
 
+class ModelCandidateOut(BaseModel):
+    id: str
+    label: str
+    installed: bool
+    usable: bool
+    device: str | None
+    reason: str | None
+    commercial_use: bool
+    license: str
+    tradeoffs: str
+    quality_rank: int
+
+
 class SeparationPlanOut(BaseModel):
     model_id: str
     model_label: str
     model_size_mb: int
     model_installed: bool
     model_license: str
+    model_commercial_use: bool = True
     device: str
     profile: str
     eta_s: float | None
     note: str | None
+    automatic: bool = True
+    reason: str = ""
+    """«Verrà usato X perché <reason>»."""
+    candidates: list[ModelCandidateOut] = []
+
+
+def _candidates_out(plan: SeparationPlan) -> list[ModelCandidateOut]:
+    return [
+        ModelCandidateOut(
+            id=c.model.id,
+            label=c.model.label,
+            installed=c.installed,
+            usable=c.usable,
+            device=c.device.value if c.device else None,
+            reason=c.reason,
+            commercial_use=c.model.commercial_use,
+            license=c.model.license,
+            tradeoffs=c.model.tradeoffs,
+            quality_rank=c.model.quality_rank,
+        )
+        for c in plan.candidates
+    ]
+
+
+def _plan_out(plan: SeparationPlan) -> SeparationPlanOut:
+    return SeparationPlanOut(
+        model_id=plan.model.id,
+        model_label=plan.model.label,
+        model_size_mb=plan.model.size_mb,
+        model_installed=plan.model_installed,
+        model_license=plan.model.license,
+        model_commercial_use=plan.model.commercial_use,
+        device=plan.device.value,
+        profile=plan.profile.value,
+        eta_s=plan.eta_s,
+        note=plan.note,
+        automatic=plan.automatic,
+        reason=plan.reason,
+        candidates=_candidates_out(plan),
+    )
+
+
+DeviceQuery = Annotated[Literal["auto", "nvidia", "cpu"] | None, Query()]
+ProfileQuery = Annotated[Literal["auto", "light", "balanced", "max"] | None, Query()]
+ModelQuery = Annotated[str | None, Query(max_length=64)]
+
+
+@router.get("/system/separation-choice", response_model=SeparationPlanOut)
+async def separation_choice(
+    settings: SettingsDep,
+    db: DatabaseDep,
+    device: DeviceQuery = None,
+    profile: ProfileQuery = None,
+    model: ModelQuery = None,
+) -> SeparationPlanOut:
+    """Modello che verrebbe usato (senza brano): per le Impostazioni."""
+    plan = await run_in_threadpool(
+        lambda: plan_separation(settings, db, None, device=device, profile=profile, model=model)
+    )
+    return _plan_out(plan)
 
 
 class SeparateIn(BaseModel):
     device: Literal["auto", "nvidia", "cpu"] | None = None
     profile: Literal["auto", "light", "balanced", "max"] | None = None
+    model: str | None = Field(default=None, max_length=64)
+    """``auto`` o l'id di un modello; ``None`` = preferenza salvata."""
     allow_download: bool = False
 
 
@@ -318,26 +409,17 @@ async def separation_plan(
     settings: SettingsDep,
     db: DatabaseDep,
     songs: SongsDep,
-    device: Annotated[Literal["auto", "nvidia", "cpu"] | None, Query()] = None,
-    profile: Annotated[Literal["auto", "light", "balanced", "max"] | None, Query()] = None,
+    device: DeviceQuery = None,
+    profile: ProfileQuery = None,
+    model: ModelQuery = None,
 ) -> SeparationPlanOut:
-    from app.separation.jobs import plan_separation
-
     song = songs.get(song_id)
     plan = await run_in_threadpool(
-        lambda: plan_separation(settings, db, song.duration_s, device=device, profile=profile)
+        lambda: plan_separation(
+            settings, db, song.duration_s, device=device, profile=profile, model=model
+        )
     )
-    return SeparationPlanOut(
-        model_id=plan.model.id,
-        model_label=plan.model.label,
-        model_size_mb=plan.model.size_mb,
-        model_installed=plan.model_installed,
-        model_license=plan.model.license,
-        device=plan.device.value,
-        profile=plan.profile.value,
-        eta_s=plan.eta_s,
-        note=plan.note,
-    )
+    return _plan_out(plan)
 
 
 @router.post("/songs/{song_id}/separate", response_model=JobOut, status_code=202)
@@ -347,6 +429,10 @@ def separate(song_id: str, body: SeparateIn, songs: SongsDep, queue: QueueDep) -
         payload["device"] = body.device
     if body.profile:
         payload["profile"] = body.profile
+    if body.model:
+        if body.model != "auto" and body.model not in MODELS:
+            raise AppError("model_not_found", "Modello di separazione sconosciuto.")
+        payload["model"] = body.model
     job = queue.get(songs.separate(song_id, payload))
     assert job is not None
     return JobOut.from_job(job)

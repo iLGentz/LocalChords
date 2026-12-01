@@ -1,4 +1,14 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent, type ReactNode } from "react";
+import {
+  useCallback,
+  useEffect,
+  useId,
+  useMemo,
+  useRef,
+  useState,
+  type KeyboardEvent,
+  type PointerEvent,
+  type ReactNode,
+} from "react";
 
 import { Button, Notice, ProgressBar } from "@/components/ui";
 import {
@@ -14,6 +24,14 @@ import {
   type Song,
 } from "@/lib/api";
 import { formatTimestamp, parseTimestamp } from "@/lib/format";
+import {
+  CHORD_SCALE,
+  DEFAULT_LYRICS_LAYOUT,
+  heightForKey,
+  LYRICS_FONT,
+  LYRICS_HEIGHT,
+  type LyricsLayout,
+} from "@/lib/lyricsLayout";
 
 interface LyricsPanelProps {
   song: Song;
@@ -21,11 +39,21 @@ interface LyricsPanelProps {
   onSeek: (t: number) => void;
   /** Nome dell'accordo come va mostrato sopra le parole. */
   chordLabel: (c: ChordEvent) => string;
+  /** Dimensione del testo e altezza della finestra karaoke (preferenze di visualizzazione). */
+  layout?: LyricsLayout;
+  onLayoutChange?: ((layout: LyricsLayout) => void) | undefined;
 }
 
 type Mode = "karaoke" | "edit";
 
-export function LyricsPanel({ song, time, onSeek, chordLabel }: LyricsPanelProps) {
+export function LyricsPanel({
+  song,
+  time,
+  onSeek,
+  chordLabel,
+  layout = DEFAULT_LYRICS_LAYOUT,
+  onLayoutChange,
+}: LyricsPanelProps) {
   const [lyrics, setLyrics] = useState<Lyrics | null>(null);
   const [chords, setChords] = useState<ChordEvent[]>([]);
   const [error, setError] = useState<ApiError | null>(null);
@@ -139,7 +167,15 @@ export function LyricsPanel({ song, time, onSeek, chordLabel }: LyricsPanelProps
       {lyrics && !working && <StatusNote songId={song.id} lyrics={lyrics} onChanged={reload} />}
 
       {lyrics && hasLines && mode === "karaoke" && (
-        <Karaoke lines={lyrics.lines} chords={chords} chordLabel={chordLabel} time={time} onSeek={onSeek} />
+        <Karaoke
+          lines={lyrics.lines}
+          chords={chords}
+          chordLabel={chordLabel}
+          time={time}
+          onSeek={onSeek}
+          layout={layout}
+          onLayoutChange={onLayoutChange}
+        />
       )}
       {lyrics && hasLines && mode === "edit" && (
         <Editor songId={song.id} lines={lyrics.lines} time={time} onSeek={onSeek} run={run} />
@@ -368,13 +404,18 @@ function Karaoke({
   chordLabel,
   time,
   onSeek,
+  layout,
+  onLayoutChange,
 }: {
   lines: LyricLine[];
   chords: ChordEvent[];
   chordLabel: (c: ChordEvent) => string;
   time: number;
   onSeek: (t: number) => void;
+  layout: LyricsLayout;
+  onLayoutChange?: ((layout: LyricsLayout) => void) | undefined;
 }) {
+  const listId = useId();
   const [follow, setFollow] = useState(true);
   const activeRef = useRef<HTMLLIElement | null>(null);
   const activeIdx = useMemo(() => {
@@ -386,17 +427,26 @@ function Karaoke({
   }, [lines, time]);
   const chordMaps = useMemo(() => lines.map((l) => chordsByWord(l, chords, chordLabel)), [lines, chords, chordLabel]);
 
+  // Anche dopo un cambio di dimensione la riga attiva resta al centro della finestra.
   useEffect(() => {
     if (follow) activeRef.current?.scrollIntoView({ block: "center", behavior: "smooth" });
-  }, [activeIdx, follow]);
+  }, [activeIdx, follow, layout.fontPx, layout.heightPx]);
 
   return (
     <div>
-      <label className="mb-2 flex items-center justify-end gap-2 text-xs text-ink-muted">
-        <input type="checkbox" checked={follow} onChange={(e) => setFollow(e.target.checked)} className="accent-[var(--brand)]" />
-        Scorri automaticamente
-      </label>
-      <ol className="flex max-h-[28rem] flex-col gap-3 overflow-y-auto pr-2" aria-label="Testo sincronizzato">
+      <div className="mb-2 flex flex-wrap items-center justify-end gap-x-4 gap-y-2 text-xs text-ink-muted">
+        {onLayoutChange && <LyricsSizeControls layout={layout} onChange={onLayoutChange} />}
+        <label className="flex items-center gap-2">
+          <input type="checkbox" checked={follow} onChange={(e) => setFollow(e.target.checked)} className="accent-[var(--brand)]" />
+          Scorri automaticamente
+        </label>
+      </div>
+      <ol
+        id={listId}
+        className="flex flex-col gap-3 overflow-y-auto pr-2 leading-normal"
+        style={{ fontSize: `${layout.fontPx}px`, maxHeight: `${layout.heightPx}px` }}
+        aria-label="Testo sincronizzato"
+      >
         {lines.map((line, i) => {
           const active = i === activeIdx;
           const chordMap = chordMaps[i] ?? new Map<string, string>();
@@ -407,7 +457,7 @@ function Karaoke({
               aria-current={active ? "true" : undefined}
               className={`flex flex-wrap gap-x-1.5 rounded-md px-2 py-1 transition-colors ${active ? "bg-raised" : ""} ${!active && line.start_s !== null && line.start_s > time ? "text-ink-muted" : ""}`}
             >
-              {line.words.length === 0 && <span className="pt-4 text-base">{line.text}</span>}
+              {line.words.length === 0 && <span className="pt-[1em] text-[1em]">{line.text}</span>}
               {line.words.map((w) => (
                 <WordChip key={w.id} word={w} chord={chordMap.get(w.id) ?? null} time={time} activeLine={active} onSeek={onSeek} />
               ))}
@@ -415,9 +465,136 @@ function Karaoke({
           );
         })}
       </ol>
+      {onLayoutChange && <HeightHandle controls={listId} layout={layout} onChange={onLayoutChange} />}
     </div>
   );
 }
+
+/** Dimensione del testo: cursore (frecce, Home/Fine) più pulsanti A− / A+, con anteprima immediata. */
+function LyricsSizeControls({ layout, onChange }: { layout: LyricsLayout; onChange: (l: LyricsLayout) => void }) {
+  const font = layout.fontPx;
+  const setFont = (px: number): void => onChange({ ...layout, fontPx: px });
+  const isDefault = font === DEFAULT_LYRICS_LAYOUT.fontPx && layout.heightPx === DEFAULT_LYRICS_LAYOUT.heightPx;
+  return (
+    <div role="group" aria-label="Dimensione del testo" className="flex items-center gap-1.5">
+      <Button
+        variant="ghost"
+        className="px-1.5 py-0.5 text-xs"
+        aria-label="Riduci il testo"
+        title="Riduci il testo"
+        disabled={font <= LYRICS_FONT.min}
+        onClick={() => setFont(font - LYRICS_FONT.step)}
+      >
+        A−
+      </Button>
+      <input
+        type="range"
+        min={LYRICS_FONT.min}
+        max={LYRICS_FONT.max}
+        step={LYRICS_FONT.step}
+        value={font}
+        onChange={(e) => setFont(Number(e.target.value))}
+        aria-label="Dimensione del testo"
+        aria-valuetext={`${font} pixel`}
+        className="w-24 accent-[var(--brand)]"
+      />
+      <Button
+        variant="ghost"
+        className="px-1.5 py-0.5 text-sm"
+        aria-label="Ingrandisci il testo"
+        title="Ingrandisci il testo"
+        disabled={font >= LYRICS_FONT.max}
+        onClick={() => setFont(font + LYRICS_FONT.step)}
+      >
+        A+
+      </Button>
+      <span className="w-10 tabular-nums" aria-hidden="true">
+        {font} px
+      </span>
+      <Button
+        variant="ghost"
+        className="px-1.5 py-0.5 text-xs"
+        disabled={isDefault}
+        onClick={() => onChange(DEFAULT_LYRICS_LAYOUT)}
+        title="Torna a dimensione e altezza predefinite"
+      >
+        Predefinite
+      </Button>
+    </div>
+  );
+}
+
+/**
+ * Maniglia per l'altezza della finestra del testo (pattern ARIA «window splitter»):
+ * trascinamento col mouse, frecce ±16 px (Maiusc ±96), PagSu/PagGiù, Home/Fine;
+ * doppio clic per l'altezza predefinita.
+ */
+function HeightHandle({
+  controls,
+  layout,
+  onChange,
+}: {
+  controls: string;
+  layout: LyricsLayout;
+  onChange: (l: LyricsLayout) => void;
+}) {
+  const drag = useRef<{ startY: number; startHeight: number } | null>(null);
+  const height = layout.heightPx;
+  const setHeight = (px: number): void => onChange({ ...layout, heightPx: px });
+
+  const onPointerDown = (e: PointerEvent<HTMLDivElement>): void => {
+    if (e.button !== 0) return;
+    e.preventDefault();
+    e.currentTarget.setPointerCapture(e.pointerId);
+    e.currentTarget.focus();
+    drag.current = { startY: e.clientY, startHeight: height };
+  };
+  const onPointerMove = (e: PointerEvent<HTMLDivElement>): void => {
+    if (!drag.current) return;
+    setHeight(drag.current.startHeight + e.clientY - drag.current.startY);
+  };
+  const endDrag = (e: PointerEvent<HTMLDivElement>): void => {
+    if (!drag.current) return;
+    drag.current = null;
+    if (e.currentTarget.hasPointerCapture(e.pointerId)) e.currentTarget.releasePointerCapture(e.pointerId);
+  };
+
+  return (
+    <div
+      role="separator"
+      tabIndex={0}
+      aria-orientation="horizontal"
+      aria-label="Altezza della finestra del testo"
+      aria-controls={controls}
+      aria-valuemin={LYRICS_HEIGHT.min}
+      aria-valuemax={LYRICS_HEIGHT.max}
+      aria-valuenow={height}
+      aria-valuetext={`${height} pixel`}
+      title="Trascina o usa le frecce per cambiare l'altezza (doppio clic: predefinita)"
+      onKeyDown={(e) => {
+        const next = heightForKey(height, e.key, e.shiftKey);
+        if (next === null) return;
+        e.preventDefault();
+        setHeight(next);
+      }}
+      onPointerDown={onPointerDown}
+      onPointerMove={onPointerMove}
+      onPointerUp={endDrag}
+      onPointerCancel={endDrag}
+      onDoubleClick={() => setHeight(DEFAULT_LYRICS_LAYOUT.heightPx)}
+      className="mt-1 flex h-4 cursor-row-resize touch-none select-none items-center justify-center rounded hover:bg-raised focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-brand"
+    >
+      <span className="h-1 w-12 rounded-full bg-line" aria-hidden="true" />
+    </div>
+  );
+}
+
+/** Accordo a 3/4 della parola, con riga alta quanto prima (12 px su 16 px: riga di 16 px). */
+const CHORD_STYLE = {
+  fontSize: `${CHORD_SCALE}em`,
+  lineHeight: 4 / 3,
+  minHeight: `${(4 / 3).toFixed(4)}em`,
+} as const;
 
 function WordChip({
   word,
@@ -441,11 +618,15 @@ function WordChip({
       onClick={() => word.start_s !== null && onSeek(word.start_s)}
       className="flex flex-col items-start text-left disabled:cursor-default"
     >
-      <span className="h-4 font-mono text-xs font-semibold text-brand" aria-hidden={chord ? undefined : "true"}>
+      <span
+        className="font-mono font-semibold text-brand"
+        style={CHORD_STYLE}
+        aria-hidden={chord ? undefined : "true"}
+      >
         {chord ?? ""}
       </span>
       <span
-        className={`rounded px-0.5 text-base ${current ? "bg-brand text-on-brand" : activeLine && sung ? "text-brand" : ""}`}
+        className={`rounded px-0.5 text-[1em] ${current ? "bg-brand text-on-brand" : activeLine && sung ? "text-brand" : ""}`}
       >
         {word.text}
       </span>

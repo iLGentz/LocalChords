@@ -10,7 +10,8 @@
   5. scarica FFmpeg portabile in tools\ffmpeg (verificandone lo SHA-256);
   6. compila l'interfaccia: usa Node.js se presente e abbastanza recente, altrimenti
      scarica in tools\node la LTS compatibile con il progetto (verificandone lo SHA-256);
-  7. applica le migrazioni del database.
+  7. applica le migrazioni del database;
+  8. installa i modelli di separazione in data\models\separation (SHA-256 verificato).
 
 .PARAMETER Runtime
   auto (predefinito: NVIDIA se nvidia-smi risponde), cpu, nvidia.
@@ -22,6 +23,9 @@
   Installa anche gli strumenti di sviluppo (pytest, mypy, ruff).
 .PARAMETER YouTube
   Installa e attiva l'adapter YouTube (yt-dlp e Deno). Disattivato di default.
+.PARAMETER Models
+  Modelli di separazione da installare: auto (predefinito: HT-Demucs 6 stem, più
+  BS-RoFormer SW se c'è una GPU NVIDIA con CUDA e almeno 8 GB), all (~755 MB), none.
 #>
 [CmdletBinding()]
 param(
@@ -30,7 +34,9 @@ param(
     [switch]$SkipFfmpeg,
     [switch]$SkipFrontend,
     [switch]$Dev,
-    [switch]$YouTube
+    [switch]$YouTube,
+    [ValidateSet('auto', 'all', 'none')]
+    [string]$Models = 'auto'
 )
 
 $ErrorActionPreference = 'Stop'
@@ -284,5 +290,18 @@ if ($SkipFrontend) {
 # ------------------------------------------------------------------------ database
 Write-Step 'Database'
 Invoke-Native $venvPython @('-m', 'app.db.migrate')
+
+# ------------------------------------------------------------- modelli di separazione
+Write-Step "Modelli di separazione ($Models)"
+if ($Models -eq 'none') {
+    Write-Note 'Nessun modello installato (-Models none): si potranno scaricare dalle Impostazioni.'
+} else {
+    & $venvPython -m app.separation.install --models $Models
+    if ($LASTEXITCODE -ne 0) {
+        Write-Note 'Alcuni modelli non sono stati installati: riesegui setup.ps1 oppure scaricali dalle Impostazioni.'
+    } else {
+        Write-Ok 'Modelli installati e verificati'
+    }
+}
 
 Write-Host "`nInstallazione completata. Avvia LocalChords con LocalChords.bat" -ForegroundColor Green

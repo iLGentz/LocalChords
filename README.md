@@ -57,7 +57,9 @@ cartella dell'app (`.uv\python`), senza toccare quello di sistema.
    - crea `.venv` e installa le dipendenze;
    - scarica FFmpeg in `tools\ffmpeg`, verificandone l'integrità;
    - compila l'interfaccia;
-   - prepara il database.
+   - prepara il database;
+   - installa i modelli di separazione in `data\models\separation`, verificandone lo SHA-256
+     (vedi `-Models`).
 
 3. Attendi il messaggio finale `Installazione completata`. Il primo download di PyTorch
    può richiedere qualche minuto.
@@ -71,6 +73,14 @@ Opzioni utili:
 | `-SkipFrontend` | non ricompila l'interfaccia |
 | `-Dev` | installa anche gli strumenti di sviluppo (pytest, mypy, ruff) |
 | `-YouTube` | installa e attiva l'adapter YouTube (yt-dlp più Deno, il runtime JavaScript che yt-dlp richiede) |
+| `-Models auto\|all\|none` | modelli di separazione da installare. `auto` (predefinito): HT-Demucs 6 stem, più BS-RoFormer SW se c'è una GPU NVIDIA con PyTorch CUDA e almeno 8 GB di VRAM. `all`: entrambi (~755 MB). `none`: nessuno |
+
+I modelli si possono installare o verificare anche in un secondo momento:
+
+```powershell
+.\.venv\Scripts\python.exe -m app.separation.install --models all   # oppure auto, o gli id
+.\.venv\Scripts\python.exe -m app.separation.install --verify       # solo controllo SHA-256
+```
 
 Lo script è idempotente: puoi rieseguirlo per aggiornare. FFmpeg viene scaricato da
 gyan.dev ("release essentials") e verificato con lo SHA-256 pubblicato.
@@ -223,20 +233,43 @@ sono il fallback. Beat This!, BTC e SongFormer arriveranno con la gestione dei m
 Voce, batteria, basso, chitarra, pianoforte e altro. Gli stem servono per **studio e pratica
 personale**. Dopo la separazione gli accordi vengono ricalcolati sul mix senza voce e batteria.
 
-| Profilo | Modello | Dispositivo | Disponibile quando |
-|---|---|---|---|
-| Leggero | HT-Demucs 6 stem (~53 MB, MIT) | CPU | sempre (runtime installato) |
-| Bilanciato | BS-RoFormer SW | DirectML | **non ancora supportato** |
-| Massima qualità | BS-RoFormer SW (~668 MB, CC-BY-NC-SA-4.0, solo uso non commerciale) | GPU NVIDIA | GPU con almeno 8 GB e PyTorch CUDA |
+Modelli inclusi (gli unici del catalogo di audio-separator 0.48 che producono i 6 stem):
+
+| Modello | Qualità | Dimensione | Licenza | Dove gira |
+|---|---|---|---|---|
+| BS-RoFormer SW | la più alta | ~668 MB | CC-BY-NC-SA-4.0, **solo uso non commerciale** | GPU NVIDIA con PyTorch CUDA e almeno 8 GB di VRAM; su CPU solo se scelto a mano (circa 6 volte la durata del brano) |
+| HT-Demucs 6 stem | buona per voce, batteria e basso; chitarra e piano deboli | ~53 MB | MIT | CPU (circa la durata del brano) o GPU con almeno 2 GB |
 
 - All'avvio un banner dice se c'è una GPU NVIDIA utilizzabile: con la GPU servono da pochi
   secondi a circa un minuto per brano, con la sola CPU 5-20 minuti.
-- In **Impostazioni**: dispositivo (Automatico / GPU NVIDIA / Solo CPU), profilo, separazione
-  automatica dopo l'import, download ed eliminazione dei modelli, spazio su disco.
-- Il dispositivo si può cambiare anche per il singolo brano. Il tempo stimato si basa sulle
-  misure reali dei brani già elaborati.
-- I modelli si scaricano solo su richiesta, mostrando prima la dimensione. Se la separazione
-  automatica è attiva e il modello è già scaricato, dopo l'import parte da sola.
+- **Installati dal setup** (`setup.ps1 -Models`, vedi Installazione): durante l'uso non si
+  scarica nulla senza conferma. Se un modello manca, il pannello Stem lo dice e offre il
+  download esplicito; dalle Impostazioni si scaricano ed eliminano.
+- **Automatico** (predefinito): sceglie il modello di qualità più alta che è installato e
+  utilizzabile su questo PC, considerando GPU, VRAM, PyTorch CUDA e RAM. Su un PC senza GPU
+  usa HT-Demucs 6 stem. Impostazioni e pannello Stem mostrano «Verrà usato: X su GPU/CPU
+  perché Y» prima di avviare; il motivo finisce anche nel log.
+- **Scelta manuale**, nelle Impostazioni (predefinita per tutti i brani) o per il singolo
+  brano: ogni modello mostra i compromessi, l'avviso di licenza non commerciale e, se non è
+  utilizzabile su questo hardware, il motivo (es. «Servono almeno 8 GB di VRAM»).
+- **Fallback**: con la scelta automatica, se un modello esaurisce la VRAM o la RAM o ha i file
+  danneggiati, si prova il successivo installato (per HT-Demucs su GPU: lo stesso modello
+  sulla CPU) e il motivo resta nel messaggio del job e nel log. Una scelta manuale non viene
+  cambiata: l'errore viene mostrato.
+- **Integrità**: prima di separare, i file del modello sono confrontati con lo SHA-256
+  pubblicato da audio-separator (una volta per avvio del worker). File danneggiati: errore
+  `model_corrupt` con l'indicazione di riscaricarli.
+- I profili restano: se scegli Leggero o Massima qualità, l'automatico resta tra i modelli
+  del profilo. Bilanciato (DirectML) **non è ancora supportato**.
+- In **Impostazioni**: dispositivo (Automatico / GPU NVIDIA / Solo CPU), profilo, modello,
+  separazione automatica dopo l'import, download ed eliminazione dei modelli, spazio su disco.
+- Dispositivo e modello si possono cambiare anche per il singolo brano. Il tempo stimato si
+  basa sulle misure reali dei brani già elaborati. Se la separazione automatica è attiva e il
+  modello scelto è installato, dopo l'import parte da sola.
+
+Errori possibili (formato `{code, message, detail}`): `model_missing`, `model_corrupt`,
+`model_unusable`, `model_not_found`, `vram_insufficient`, `out_of_memory`, `gpu_unavailable`,
+`separation_unavailable`, `model_download_failed`.
 
 ## Testi sincronizzati
 
@@ -281,6 +314,19 @@ Il tema si sceglie dall'intestazione o da **Impostazioni → Aspetto** ed è ric
 sessioni. Contrasti WCAG AA in tutti i temi, focus visibile, collegamento "Vai al contenuto",
 etichette ARIA, navigazione da tastiera; le animazioni si disattivano se Windows ha le
 animazioni ridotte.
+
+**Finestra del testo** (karaoke, con gli accordi sopra le parole): si regola dalla riga sopra
+il testo e dalla maniglia sotto.
+
+| Controllo | Uso | Limiti (predefinito) |
+|---|---|---|
+| Dimensione del testo | cursore (frecce, Home/Fine) o pulsanti **A−** / **A+**; gli accordi restano a 3/4 della parola | 12-32 px (16) |
+| Altezza della finestra | trascina la maniglia sotto il testo, oppure frecce ±16 px (Maiusc ±96), PagSu/PagGiù, Home/Fine; doppio clic per tornare al predefinito | 192-1200 px (448) |
+
+L'anteprima è immediata. **Predefinite** riporta entrambi ai valori iniziali. Le scelte sono
+salvate nelle preferenze di visualizzazione e valgono per tutti i brani. Scorrimento
+automatico, clic su una parola per saltare a quel punto e accordi sopra le parole funzionano
+a ogni dimensione; dopo un cambio la riga attiva torna al centro.
 
 ## Player e pratica
 
@@ -470,12 +516,13 @@ frontend\       Vite + React + TypeScript + Tailwind, compilato in statico e ser
 | GET | `/api/songs/{id}/chords` | solo gli accordi |
 | GET | `/api/songs/{id}/waveform` | picchi della waveform (JSON) |
 | POST | `/api/songs/{id}/analyze` | rilancia l'analisi (sostituisce i risultati) |
-| GET | `/api/songs/{id}/separation-plan?device=` | modello, dispositivo e tempo stimato per la separazione |
+| GET | `/api/songs/{id}/separation-plan?device=&model=` | modello, dispositivo, tempo stimato, motivo della scelta e stato di ogni modello |
+| GET | `/api/system/separation-choice?device=&profile=&model=` | come sopra ma senza brano (per le Impostazioni) |
 | POST | `/api/songs/{id}/separate` | separa in 6 stem (`device`, `profile`, `allow_download`) |
 | GET / DELETE | `/api/songs/{id}/stems` | elenco ed eliminazione degli stem |
 | GET | `/api/songs/{id}/stems/{tipo}/audio` | singolo stem (FLAC) |
 | GET | `/api/system/hardware` | CPU, RAM, GPU, runtime, profili e stime |
-| GET / PUT | `/api/settings/processing` | dispositivo, profilo, separazione automatica |
+| GET / PUT | `/api/settings/processing` | dispositivo, profilo, modello di separazione (`auto` o id), separazione automatica |
 | GET | `/api/models` | modelli con dimensione, licenza e stato |
 | POST / DELETE | `/api/models/{id}` (`/download`) | scarica o elimina un modello |
 | GET | `/api/system/storage` | occupazione su disco |
@@ -491,7 +538,7 @@ frontend\       Vite + React + TypeScript + Tailwind, compilato in statico e ser
 | PATCH | `/api/songs/{id}/view` | trasposizione, capo, semplificazione del brano |
 | PATCH | `/api/songs/{id}/chords/{chordId}` | modifica un accordo (`chord`, `simplify_exempt`) |
 | POST | `/api/songs/{id}/chords/{chordId}/restore` | riporta l'accordo all'originale |
-| GET / PUT | `/api/settings/display` | notazione, strumento, vista compatta |
+| GET / PUT | `/api/settings/display` | notazione, strumento, vista compatta, dimensione e altezza del testo (`lyrics_font_px`, `lyrics_height_px`) |
 | GET / POST | `/api/songs/{id}/tabs` | tab di chitarra e basso / generazione |
 | POST | `/api/songs/{id}/export` | `pdf`, `txt`, `chordpro`, `tabs_pdf` (file subito) · `wav`, `mp3` (job) |
 | GET | `/api/exports/{jobId}` | file del mix esportato |
@@ -537,7 +584,12 @@ verificata su `setup.ps1`, `LocalChords.bat`, `pyproject.toml`, `app/config.py` 
   per parola meno precisi; serve l'editor.
 - **Tab** indicative: corda e tasto sono stimati.
 - **Separazione**: profilo Bilanciato (DirectML) non disponibile; chitarra e piano restano gli
-  stem più deboli anche con BS-RoFormer.
+  stem più deboli anche con BS-RoFormer. Solo due modelli producono i 6 stem: i Demucs a 4
+  stem (htdemucs, htdemucs_ft, hdemucs_mmi) non sono inclusi. Le soglie di VRAM (8 GB per
+  BS-RoFormer SW, 2 GB per HT-Demucs) e di RAM (8 GB per BS-RoFormer su CPU) sono stime
+  prudenti, non misure. Il fallback dopo un errore di VRAM non è ancora stato provato su una
+  GPU reale. La licenza di BS-RoFormer SW non è dichiarata dalla libreria: è quella indicata
+  dall'autore dei pesi.
 - **Memoria**: il player tiene in RAM i 6 stem decodificati (~500 MB per 4 minuti).
 - **Editor degli accordi**: si modifica il simbolo e si ripristina l'originale via API; dividere,
   unire e trascinare i confini degli accordi e delle sezioni dall'interfaccia non è ancora
@@ -552,6 +604,8 @@ verificata su `setup.ps1`, `LocalChords.bat`, `pyproject.toml`, `app/config.py` 
 4. Trascinamento dei file e download degli export nella finestra dell'app.
 5. Sequenza di esempio da riga di comando con titoli accentati (PowerShell 5.1).
 6. Tempi di elaborazione (le stime attuali sono valori iniziali).
+7. Modelli di separazione su CUDA: `setup.ps1 -Models auto` con GPU, scelta automatica di
+   BS-RoFormer SW, VRAM reale usata e fallback dopo un errore di VRAM.
 
 I test automatici (pytest, Vitest, Playwright) girano su audio sintetico: non sostituiscono
 la prova con brani reali. Le scelte tecniche e le loro motivazioni sono in `docs\DECISIONI.md`.
