@@ -25,6 +25,8 @@ Tutto gira sul tuo PC: nessun account, nessun servizio cloud obbligatorio.
 > e brani reali.
 >
 > I punti marcati **⚠ Da verificare** non sono ancora stati provati da capo a fondo.
+>
+> **Versione attuale: 0.10.0** (01/12/2026). L'elenco delle versioni è in [Versioni](#versioni).
 
 ## Prima di iniziare
 
@@ -609,6 +611,26 @@ verificata su `setup.ps1`, `LocalChords.bat`, `pyproject.toml`, `app/config.py` 
 
 I test automatici (pytest, Vitest, Playwright) girano su audio sintetico: non sostituiscono
 la prova con brani reali. Le scelte tecniche e le loro motivazioni sono in `docs\DECISIONI.md`.
+
+## Versioni
+
+Ogni versione ha un tag git (`v0.1.0` … `v0.10.0`). Per vedere o provare una versione:
+`git tag -n1` elenca i tag con la descrizione, `git switch --detach v0.8.0` apre quella
+versione, `git switch main` riporta all'ultima. Le versioni fino alla 0.9.0 sono state
+numerate a posteriori, una per fase del piano.
+
+| Versione | Data | Contenuto |
+|---|---|---|
+| **0.10.0** | 01/12/2026 | Modelli di separazione installati dal setup (`-Models auto\|all\|none`, SHA-256 verificato), scelta **Automatica** del modello migliore per l'hardware con fallback, selezione manuale nelle Impostazioni e per brano. Finestra del testo con dimensione del font e altezza regolabili. Download di Whisper con avanzamento e annullabile, setup che scarica Node.js se manca, correzione dei processi figli bloccati su Windows (stdin) |
+| 0.9.0 | 24/11/2026 | Tema Cyber e scelta del tema dalle Impostazioni, grafo del progetto (graphify), un solo README con guida per iniziare e documentazione tecnica |
+| 0.8.0 | 24/11/2026 | Fase 9: export di accordi e testo (PDF, TXT, ChordPro), tab in PDF, mix audio e stem in WAV/MP3 |
+| 0.7.0 | 24/11/2026 | Fase 8: interfaccia completa su tre colonne, temi Scuro, Chiaro e Sistema, accessibilità (WCAG AA, tastiera, ARIA) |
+| 0.6.0 | 24/11/2026 | Fase 7: trasposizione, capo, semplificazione degli accordi, notazioni americana/italiana/numerica, diagrammi per chitarra, ukulele e pianoforte, tab indicative |
+| 0.5.0 | 24/11/2026 | Fase 6: player con mixer dei 6 stem, velocità e tonalità indipendenti, loop A-B e metronomo |
+| 0.4.0 | 24/11/2026 | Fase 5: testi da LRCLIB o trascritti con Whisper, sincronizzati parola per parola, con editor e annulla/ripristina |
+| 0.3.0 | 24/11/2026 | Fasi 3 e 4: analisi (beat, BPM, tonalità, accordi, sezioni, waveform), separazione in 6 stem, rilevamento dell'hardware con profili, spazio su disco |
+| 0.2.0 | 24/11/2026 | Fase 2: importazione dei brani da file locale (e da YouTube, se attivato), anteprima e rilevamento dei duplicati |
+| 0.1.0 | 24/11/2026 | Fase 1: scheletro dell'app (FastAPI, SQLite con migrazioni, coda dei job e worker, finestra desktop, setup.ps1) |
 
 ## Dipendenze esterne e licenze
 

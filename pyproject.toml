@@ -1,6 +1,6 @@
 [project]
 name = "localchords"
-version = "0.1.0"
+version = "0.10.0"
 description = "App desktop local-first per Windows: accordi, testi sincronizzati, tab e stem da un file audio."
 readme = "README.md"
 requires-python = ">=3.12,<3.13"
